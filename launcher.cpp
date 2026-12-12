@@ -2276,6 +2276,125 @@ namespace ActionHelpers {
         return currentPaths;
     }
 
+    // [新增] 通用通配符路径展开函数 (供 iniwrite / replace / replaceline 使用)
+    // 将包含通配符的路径模式 (如 "Data\1.2.8.????\Portable.ini" 或 "Data\*\Portable.xml")
+    // 展开为实际存在的文件路径列表 通配符层级使用 FindFirstFileW + WildcardMatch 严格校验
+    // (强制 ? 匹配恰好一个字符) 无通配符时直接返回原路径, 是否存在由调用方检查, 行为不变
+    std::vector<std::wstring> ExpandWildcardPaths(const std::wstring& pathPattern) {
+        std::vector<std::wstring> results;
+
+        // 无通配符 直接返回原路径
+        if (pathPattern.find(L'*') == std::wstring::npos &&
+            pathPattern.find(L'?') == std::wstring::npos) {
+            results.push_back(pathPattern);
+            return results;
+        }
+
+        // 分割路径: "Data\1.2.8.????\Portable.ini" -> ["Data", "1.2.8.????", "Portable.ini"]
+        // (先统一分隔符: Windows 文件名不允许 '/' 出现在路径中时必为分隔符)
+        std::vector<std::wstring> segments;
+        std::wstring seg;
+        for (size_t i = 0; i <= pathPattern.size(); ++i) {
+            wchar_t c = (i == pathPattern.size()) ? L'\\' : pathPattern[i];
+            if (c == L'/' ) c = L'\\'; // 归一正斜杠
+            if (i == pathPattern.size() || c == L'\\') {
+                segments.push_back(seg);
+                seg.clear();
+            } else {
+                seg.push_back(c);
+            }
+        }
+
+        // 找到最后一个非空段 (正确处理末尾反斜杠或连续反斜杠产生的空段)
+        size_t lastNonEmpty = segments.size();
+        for (size_t k = segments.size(); k > 0; --k) {
+            if (!segments[k - 1].empty()) { lastNonEmpty = k - 1; break; }
+        }
+
+        // 初始化起始层级
+        std::vector<std::wstring> currentPaths;
+        size_t startIndex = 0;
+
+        if (!segments.empty() && segments[0].size() >= 2 && segments[0][1] == L':') {
+            // 绝对路径 (X:\...)
+            currentPaths.push_back(segments[0] + L"\\");
+            startIndex = 1;
+        } else if (!segments.empty() && segments[0].empty()) {
+            // 根相对路径 (\...)
+            currentPaths.push_back(L"\\");
+            startIndex = 1;
+        } else if (!segments.empty()) {
+            // 相对路径 基于进程当前目录
+            currentPaths.push_back(L".");
+            startIndex = 0;
+        } else {
+            return results;
+        }
+
+        // 逐层展开
+        for (size_t i = startIndex; i < segments.size(); ++i) {
+            const std::wstring& part = segments[i];
+            if (part.empty()) continue;
+
+            const bool lastSegment = (i == lastNonEmpty);
+            std::vector<std::wstring> nextPaths;
+
+            for (const auto& basePath : currentPaths) {
+                std::wstring searchPath;
+                if (basePath == L".") searchPath = part;
+                else if (basePath.back() == L'\\') searchPath = basePath + part;
+                else searchPath = basePath + L"\\" + part;
+
+                const bool hasWildcard = (part.find(L'*') != std::wstring::npos ||
+                                          part.find(L'?') != std::wstring::npos);
+
+                if (hasWildcard) {
+                    WIN32_FIND_DATAW findData;
+                    HANDLE hFind = FindFirstFileW(searchPath.c_str(), &findData);
+                    if (hFind != INVALID_HANDLE_VALUE) {
+                        do {
+                            const std::wstring name = findData.cFileName;
+                            if (name == L"." || name == L"..") continue;
+
+                            const bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+                            // 最后一层只匹配文件 中间层匹配目录和文件 (文件作为叶子也可继续展开)
+                            if (lastSegment && isDir) continue;
+
+                            // [核心] 使用严格的 WildcardMatch 再次校验
+                            // FindFirstFile 的 ? 可能匹配空字符 这里强制 ? 匹配一个字符
+                            if (!::WildcardMatch(name.c_str(), part.c_str())) continue;
+
+                            std::wstring newPath;
+                            if (basePath == L".") newPath = name;
+                            else if (basePath.back() == L'\\') newPath = basePath + name;
+                            else newPath = basePath + L"\\" + name;
+
+                            nextPaths.push_back(newPath);
+                        } while (FindNextFileW(hFind, &findData));
+                        FindClose(hFind);
+                    }
+                } else {
+                    // 普通名称层: 直接存在性检查
+                    DWORD attrs = GetFileAttributesW(searchPath.c_str());
+                    if (attrs == INVALID_FILE_ATTRIBUTES) continue;
+                    const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    if (isDir) {
+                        if (lastSegment) continue; // 最后一层必须是文件
+                        nextPaths.push_back(searchPath);
+                    } else {
+                        if (!lastSegment) continue; // 中间层必须是目录 (文件无法继续深入)
+                        nextPaths.push_back(searchPath);
+                    }
+                }
+            }
+            currentPaths = nextPaths;
+            if (currentPaths.empty()) return results; // 该层级无匹配
+        }
+
+        return currentPaths;
+    }
+
      // [完全替换] 支持递归遍历的删除文件函数
     void HandleDeleteFile(const std::wstring& pathPattern) {
         // 检查是否存在递归标记 "\*\"
@@ -5095,19 +5214,35 @@ void ExecuteActionOperation(const ActionOpData& opData, std::map<std::wstring, s
             IniWriteOp mutable_op = arg;
             mutable_op.path = ResolveToAbsolutePath(ExpandVariables(arg.path, variables), variables);
             mutable_op.value = ExpandVariables(arg.value, variables);
-            ActionHelpers::HandleIniWrite(mutable_op);
+            // [新增] 路径通配符支持 (如 Data\1.2.8.????\Portable.ini / Data\*\Portable.ini)
+            // 展开为所有匹配的实际文件后逐个写入; 无通配符时返回原路径 行为不变
+            for (const auto& actualPath : ActionHelpers::ExpandWildcardPaths(mutable_op.path)) {
+                IniWriteOp single = mutable_op;
+                single.path = actualPath;
+                ActionHelpers::HandleIniWrite(single);
+            }
         } else if constexpr (std::is_same_v<T, ReplaceOp>) {
             ReplaceOp mutable_op = arg;
             mutable_op.path = ResolveToAbsolutePath(ExpandVariables(arg.path, variables), variables);
             mutable_op.findText = ExpandVariables(arg.findText, variables);
             mutable_op.replaceText = ExpandVariables(arg.replaceText, variables);
-            ActionHelpers::HandleReplace(mutable_op);
+            // [新增] 路径通配符支持 (如 Data\1.2.8.????\Portable.ini / Data\*\Portable.ini)
+            for (const auto& actualPath : ActionHelpers::ExpandWildcardPaths(mutable_op.path)) {
+                ReplaceOp single = mutable_op;
+                single.path = actualPath;
+                ActionHelpers::HandleReplace(single);
+            }
         } else if constexpr (std::is_same_v<T, ReplaceLineOp>) {
             ReplaceLineOp mutable_op = arg;
             mutable_op.path = ResolveToAbsolutePath(ExpandVariables(arg.path, variables), variables);
             mutable_op.lineStart = ExpandVariables(arg.lineStart, variables);
             mutable_op.replaceLine = ExpandVariables(arg.replaceLine, variables);
-            ActionHelpers::HandleReplaceLine(mutable_op);
+            // [新增] 路径通配符支持 (如 Data\1.2.8.????\Portable.xml / Data\*\Portable.xml)
+            for (const auto& actualPath : ActionHelpers::ExpandWildcardPaths(mutable_op.path)) {
+                ReplaceLineOp single = mutable_op;
+                single.path = actualPath;
+                ActionHelpers::HandleReplaceLine(single);
+            }
         }
         else if constexpr (std::is_same_v<T, EnvVarOp>) {
             ActionHelpers::HandleEnvVar(arg, variables, iniContent);
