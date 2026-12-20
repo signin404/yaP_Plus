@@ -6541,9 +6541,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 
                                             if (shouldHaveBeenLinked) {
                                                 std::wstring destFullPath = op_data.linkPath + L"\\" + itemName;
-                                                if (PathFileExistsW(destFullPath.c_str())) {
-                                                    op_data.createdLinks.push_back({destFullPath, L""});
-                                                }
+                                                // [修复] 崩溃残留: 不再要求链接文件当前存在
+                                                // 崩溃前它可能已被后续 file= 操作改名 (如 dxgi.dll -> D3D12.dll)
+                                                // 此时存在性检查会漏登记 导致恢复改名后 dxgi.dll 残留
+                                                // 清理按逆序执行 (后配置的 file= 恢复先于本 hardlink 清理)
+                                                // 届时文件会被恢复出来 正好在此被删除
+                                                // 若该路径始终不存在 ForceDeleteFile/RemoveDirectoryW 为无害空操作
+                                                op_data.createdLinks.push_back({destFullPath, L""});
                                                 std::wstring backupPath = destFullPath + L"_Backup";
                                                 if (PathFileExistsW(backupPath.c_str())) {
                                                     op_data.backedUpPaths.push_back({backupPath, destFullPath});
