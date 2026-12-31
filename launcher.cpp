@@ -1534,6 +1534,32 @@ namespace ActionHelpers {
         DeleteFileW(path.c_str());
     }
 
+    // [新增] 硬链接清理 (带修改日期检查)
+    // 对比链接侧文件与 Other\ 源文件的修改日期:
+    //   相同   -> 两侧仍是同一硬链接 (元数据共享, 内容天然一致), 直接删除链接侧 (原行为)
+    //   不同   -> 程序运行期间以"另存新文件替换"的方式改写了链接侧 (硬链接已断开),
+    //             先将链接侧复制覆盖回源文件保存修改, 最后再删除链接侧
+    // 源路径为空 / 任一侧属性读取失败 (如源文件已被删) -> 保持原行为, 直接删除
+    void CleanupHardlinkFileWithDateCheck(const std::wstring& linkFile, const std::wstring& srcFile) {
+        if (!srcFile.empty()) {
+            WIN32_FILE_ATTRIBUTE_DATA fadLink, fadSrc;
+            if (GetFileAttributesExW(linkFile.c_str(), GetFileExInfoStandard, &fadLink) &&
+                GetFileAttributesExW(srcFile.c_str(), GetFileExInfoStandard, &fadSrc)) {
+                if (CompareFileTime(&fadLink.ftLastWriteTime, &fadSrc.ftLastWriteTime) != 0) {
+                    // 源文件若带只读属性会导致覆盖失败 先清除
+                    DWORD srcAttr = GetFileAttributesW(srcFile.c_str());
+                    if (srcAttr != INVALID_FILE_ATTRIBUTES && (srcAttr & FILE_ATTRIBUTE_READONLY)) {
+                        SetFileAttributesW(srcFile.c_str(), srcAttr & ~FILE_ATTRIBUTE_READONLY);
+                    }
+                    // 覆盖回 Other\ (CopyFileW 会保留源文件修改时间)
+                    CopyFileW(linkFile.c_str(), srcFile.c_str(), FALSE);
+                }
+            }
+        }
+        // 删除 {EXEPATH} 侧文件 (原行为; 文件不存在时为无害空操作)
+        ForceDeleteFile(linkFile.c_str());
+    }
+
     // [新增] 处理 CopyMoveOp 的通配符逻辑
     void ProcessWildcardCopyMove(const CopyMoveOp& op) {
         // 1. 确保目标父目录存在
@@ -4347,7 +4373,8 @@ void PerformStartupOperation(StartupShutdownOperationData& opData) {
                             }
                             if (arg.isHardlink) {
                                 if (CreateHardLinkW(destFullPath.c_str(), srcFullPath.c_str(), NULL)) {
-                                    arg.createdLinks.push_back({destFullPath, L""});
+                                    // [修改] 记录源路径 (原为 L"") 供清理时做修改日期比对
+                                    arg.createdLinks.push_back({destFullPath, srcFullPath});
                                 }
                             } else if (arg.isJunction) {
                                 // [新增] 创建目录链接点
@@ -4568,6 +4595,10 @@ void PerformShutdownOperation(StartupShutdownOperationData& opData) {
                     const std::wstring& pathToDelete = linkPair.first;
                     if (PathIsDirectoryW(pathToDelete.c_str())) {
                         RemoveDirectoryW(pathToDelete.c_str());
+                    } else if (arg.isHardlink) {
+                        // [修改] 硬链接: 删除前对比链接侧与 Other\ 源文件的修改日期
+                        // 不同则先把改写过的链接侧覆盖回源文件 再删除
+                        ActionHelpers::CleanupHardlinkFileWithDateCheck(pathToDelete, linkPair.second);
                     } else {
                         ActionHelpers::ForceDeleteFile(pathToDelete.c_str());
                     }
@@ -4575,12 +4606,19 @@ void PerformShutdownOperation(StartupShutdownOperationData& opData) {
             } else {
                 if (arg.isHardlink && arg.isDirectory) {
                     for (auto it = arg.createdLinks.rbegin(); it != arg.createdLinks.rend(); ++it) {
-                        ActionHelpers::ForceDeleteFile(it->first.c_str());
+                        // [修改] 硬链接: 删除前对比修改日期 (源路径由 CreateHardLinksRecursive 登记)
+                        // 不同则先把改写过的链接侧覆盖回源文件 再删除
+                        ActionHelpers::CleanupHardlinkFileWithDateCheck(it->first, it->second);
                     }
                     PerformFileSystemOperation(FO_DELETE, arg.linkPath);
                 } else {
                     if (arg.isDirectory) {
                         PerformFileSystemOperation(FO_DELETE, arg.linkPath);
+                    }
+                    else if (arg.isHardlink) {
+                        // [修改] 单文件硬链接 (hardlink={EXEPATH}\settings.ini :: Other\settings.ini):
+                        // 删除前对比修改日期 不同则先覆盖回 Other\settings.ini 再删除
+                        ActionHelpers::CleanupHardlinkFileWithDateCheck(arg.linkPath, arg.targetPath);
                     }
                     else {
                         ActionHelpers::ForceDeleteFile(arg.linkPath.c_str());
@@ -6547,7 +6585,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
                                                 // 清理按逆序执行 (后配置的 file= 恢复先于本 hardlink 清理)
                                                 // 届时文件会被恢复出来 正好在此被删除
                                                 // 若该路径始终不存在 ForceDeleteFile/RemoveDirectoryW 为无害空操作
-                                                op_data.createdLinks.push_back({destFullPath, L""});
+                                                // [修改] 记录源路径 (原为 L"") 供清理时做修改日期比对
+                                                op_data.createdLinks.push_back({destFullPath, op_data.targetPath + L"\\" + itemName});
                                                 std::wstring backupPath = destFullPath + L"_Backup";
                                                 if (PathFileExistsW(backupPath.c_str())) {
                                                     op_data.backedUpPaths.push_back({backupPath, destFullPath});
